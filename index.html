@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<div id="container"></div>
+<script type="module">
+import * as d3 from "https://cdn.jsdelivr.net/npm/d3@7/+esm";
+
+// ---- Load + parse ----
+const parseDate = d3.utcParse("%Y-%m-%d");
+
+const data = await d3.csv("temperature_daily.csv", d => {
+  const dt = parseDate(d.date);
+  return {
+    date: dt,
+    year: dt.getUTCFullYear(),
+    month: dt.getUTCMonth(),      // 0..11
+    day: dt.getUTCDate(),         // 1..31
+    tmax: +d.max_temperature,
+    tmin: +d.min_temperature
+  };
+});
+
+// ---- Chart setup ----
+const width = 1280, height = 800;
+const marginTop = 20, marginRight = 220, marginBottom = 30, marginLeft = 60;
+
+const monthLabels = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const years = d3.range(2008, 2018);
+const CELL_PAD = 0.15;   // gap between cells (try 0.1–0.3)
+const OUTER_PAD = 0.05;  // gap at edges (optional)
+
+const x = d3.scaleBand()
+  .domain(years)
+  .range([marginLeft, width - marginRight])
+  .paddingInner(CELL_PAD)
+  .paddingOuter(OUTER_PAD);
+
+const y = d3.scaleBand()
+  .domain(d3.range(12))
+  .range([marginTop, height - marginBottom])
+  .paddingInner(CELL_PAD)
+  .paddingOuter(OUTER_PAD);
+
+
+const svg = d3.create("svg").attr("width", width).attr("height", height);
+
+// Axes
+svg.append("g")
+  .attr("transform", `translate(0,${marginTop})`)
+  .call(d3.axisTop(x).tickFormat(d3.format("d")));
+
+svg.append("g")
+  .attr("transform", `translate(${marginLeft},0)`)
+  .call(d3.axisLeft(y).tickFormat(m => monthLabels[m]));
+
+// 11-category palette: indigo → blue → greens → yellow → oranges → red
+const COLORS_11 = d3.quantize(d3.interpolateSpectral, 11).reverse();
+
+// 10 cut points -> 11 bins from 0..40 (every 4°C)
+const thresholds = d3.range(4, 40, 4); // [4,8,12,...,36]
+
+const color = d3.scaleThreshold()
+  .domain(thresholds)
+  .range(COLORS_11);
+
+// group daily rows by year-month
+const byYearMonth = d3.group(data, d => d.year, d => d.month);
+
+// build cell data with monthly summaries
+const cellData = d3.cross(years, d3.range(12)).map(([year, month]) => {
+  const rows = byYearMonth.get(year)?.get(month) ?? [];
+  return {
+    year,
+    month,
+    minTemp: d3.min(rows, d => d.tmin),
+    maxTemp: d3.max(rows, d => d.tmax),
+    mode: "max" // initial color mode for each cell ("max" or "min")
+  };
+});
+
+// helper to choose fill based on current mode
+function cellFill(d) {
+  const vRaw = d.mode === "max" ? d.maxTemp : d.minTemp;
+  if (vRaw == null || Number.isNaN(vRaw)) return "#eee";
+
+  const v = Math.max(0, Math.min(40, vRaw)); // clamp to 0..40
+  return color(v);
+}
+
+const cells = svg.append("g")
+  .selectAll("g.cell")
+  .data(cellData, d => `${d.year}-${d.month}`)
+  .join("g")
+    .attr("class", "cell")
+    .attr("transform", d => `translate(${x(d.year)},${y(d.month)})`);
+
+
+const tooltip = d3.select("body")
+  .append("div")
+  .style("position", "absolute")
+  .style("pointer-events", "none")
+  .style("background", "rgba(0,0,0,0.8)")
+  .style("color", "white")
+  .style("padding", "6px 8px")
+  .style("border-radius", "4px")
+  .style("font", "12px sans-serif")
+  .style("display", "none");
+
+const fmtYYYYMM = d3.utcFormat("%Y-%m");
+const fmt1 = d3.format(".1f");
+
+// helper to format year-month from your cell datum
+function cellYYYYMM(d) {
+  return fmtYYYYMM(new Date(Date.UTC(d.year, d.month, 1)));
+}
+
+// the background color rect
+cells.append("rect")
+  .attr("class", "bg")
+  .attr("width", x.bandwidth())
+  .attr("height", y.bandwidth())
+  .attr("stroke", "#ddd")
+  .attr("fill", cellFill)
+  .on("click", function(event, d) {
+    d.mode = (d.mode === "max") ? "min" : "max";
+    d3.select(this).attr("fill", cellFill(d));
+  })
+  .on("mouseover", (event, d) => {
+    tooltip.style("display", "block")
+      .html(`
+        <div><b>${cellYYYYMM(d)}</b></div>
+        <div>Min: ${d.minTemp == null ? "N/A" : fmt1(d.minTemp)} Celsius</div>
+        <div>Max: ${d.maxTemp == null ? "N/A" : fmt1(d.maxTemp)} Celsius</div>
+      `);
+  })
+  .on("mousemove", (event) => {
+    const [px, py] = d3.pointer(event);
+    tooltip
+      .style("left", (event.pageX + 12) + "px")
+      .style("top", (event.pageY + 12) + "px");
+  })
+  .on("mouseout", () => {
+    tooltip.style("display", "none");
+  });
+
+// Draw mini line charts
+const [tminAll, tmaxAll] = d3.extent(data.flatMap(d => [d.tmin, d.tmax]));
+
+// Draw mini line charts
+cells.each(function(d) {
+  const yr = d.year;
+  const mo = d.month;
+
+  const cell = d3.select(this);
+  const rows = (byYearMonth.get(yr)?.get(mo) ?? []).slice().sort((a,b) => a.day - b.day);
+  if (!rows.length) return;
+
+  const w = x.bandwidth();
+  const h = y.bandwidth();
+  const pad = 2;
+
+  const xDay = d3.scaleLinear()
+    .domain([1, d3.max(rows, r => r.day)])
+    .range([pad, w - pad]);
+
+  const yTemp = d3.scaleLinear()
+    .domain([tminAll, tmaxAll])
+    .range([h - pad, pad]);
+
+  const lineMax = d3.line()
+    .x(r => xDay(r.day))
+    .y(r => yTemp(r.tmax));
+
+  const lineMin = d3.line()
+    .x(r => xDay(r.day))
+    .y(r => yTemp(r.tmin));
+
+  cell.append("path")
+    .datum(rows)
+    .attr("d", lineMax)
+    .attr("fill", "none")
+    .attr("stroke", "green")
+    .attr("stroke-width", 1);
+
+  cell.append("path")
+    .datum(rows)
+    .attr("d", lineMin)
+    .attr("fill", "none")
+    .attr("stroke", "lightblue")
+    .attr("stroke-width", 1);
+});
+
+// --- Legend sizing proportional to chart ---
+const legendBins = color.range().length; // 11
+const legendHeight = height * 0.6;       // 60% of chart height
+const gap = Math.max(2, height * 0.004); // proportional gap
+
+const box = (legendHeight - gap * (legendBins - 1)) / legendBins; // swatch size
+
+const legendX = width - marginRight + 20;
+const legendY = marginTop + (height - marginTop - marginBottom - legendHeight) / 2;
+
+// build labels as before...
+const colors = color.range();
+const labels = colors.map((_, i) => {
+    if(i === 0){
+        return "0 Celsius";
+    }
+    if(i > thresholds.length){
+        return "40 Celsius"
+    }
+    return ""
+});
+
+const legend = svg.append("g")
+  .attr("class", "legend")
+  .attr("transform", `translate(${legendX},${legendY})`);
+
+legend.selectAll("rect")
+  .data(colors)
+  .join("rect")
+    .attr("x", 0)
+    .attr("y", (d, i) => i * (box + gap))
+    .attr("width", box)
+    .attr("height", box)
+    .attr("fill", d => d)
+    .attr("stroke", "#999");
+
+legend.selectAll("text")
+  .data(labels)
+  .join("text")
+    .attr("x", box + 8)
+    .attr("y", (d, i) => i * (box + gap) + box / 2)
+    .attr("dominant-baseline", "middle")
+    .style("font-size", `${Math.max(10, box * 0.55)}px`)
+    .text(d => d);
+
+container.append(svg.node());
+</script>
